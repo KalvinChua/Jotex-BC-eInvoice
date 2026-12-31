@@ -850,6 +850,232 @@ codeunit 50312 "eInvoice Submission Status"
         exit(StrSubstNo('%1/%2/share/%3', BaseUrl, DocumentUuid, LongId));
     end;
 
+    procedure GetDocumentSubmissionPage(Entry: Record "eInvoice Submission Log"; var ResponseText: Text; var FailureReason: Text): Boolean
+    var
+        Setup: Record "eInvoiceSetup";
+        AccessToken: Text;
+        CorrelationId: Text;
+        OverallStatus: Text;
+        DateTimeReceived: Text;
+        PageDetails: Text;
+        DocumentType: Text;
+        PageNo: Integer;
+        DocumentCount: Integer;
+        RetrievedCount: Integer;
+        PageCount: Integer;
+    begin
+        Clear(ResponseText);
+        Clear(FailureReason);
+        if not IsJotexCompany() then begin
+            FailureReason := 'e-Invoice status refresh is enabled only for JOTEX SDN BHD.';
+            exit(false);
+        end;
+        if not ValidateSubmissionUid(Entry."Submission UID") then begin
+            FailureReason := 'Invalid Submission UID. Verify the original submission.';
+            exit(false);
+        end;
+        if IsMissingValidationValue(Entry."Document UUID") then begin
+            FailureReason := 'Document UUID is missing. Verify the original submission.';
+            exit(false);
+        end;
+        if not Setup.Get('SETUP') then begin
+            FailureReason := 'e-Invoice Setup was not found.';
+            exit(false);
+        end;
+        if Entry.Environment <> Setup.Environment then begin
+            FailureReason := 'The submission environment does not match e-Invoice Setup.';
+            exit(false);
+        end;
+
+        eInvoiceHelper.InitializeHelper();
+        AccessToken := eInvoiceHelper.GetAccessTokenFromSetup(Setup);
+        if AccessToken = '' then begin
+            FailureReason := 'Failed to obtain a MyInvois access token.';
+            exit(false);
+        end;
+
+        CorrelationId := CreateGuid();
+        PageNo := 1;
+        repeat
+            if not GetSubmissionPage(Entry."Submission UID", PageNo, 100, Setup, AccessToken, CorrelationId,
+                                    ResponseText, OverallStatus, DocumentCount, DateTimeReceived, PageDetails, DocumentType) then begin
+                FailureReason := PageDetails;
+                exit(false);
+            end;
+
+            if SubmissionPageContainsUuid(ResponseText, Entry."Document UUID") then
+                exit(true);
+
+            PageCount := GetDocumentCountFromPage(ResponseText);
+            RetrievedCount += PageCount;
+            if (PageCount = 0) or (RetrievedCount >= DocumentCount) then begin
+                FailureReason := StrSubstNo('Document UUID %1 was not found in the submission.', Entry."Document UUID");
+                exit(false);
+            end;
+            PageNo += 1;
+            Sleep(4000);
+        until false;
+    end;
+
+    local procedure SubmissionPageContainsUuid(ResponseText: Text; DocumentUuid: Text): Boolean
+    var
+        Response: JsonObject;
+        Document: JsonObject;
+        Token: JsonToken;
+        Documents: JsonArray;
+        i: Integer;
+    begin
+        if not Response.ReadFrom(ResponseText) then
+            exit(false);
+        if not Response.Get('documentSummary', Token) or not Token.IsArray() then
+            exit(false);
+        Documents := Token.AsArray();
+        for i := 0 to Documents.Count() - 1 do begin
+            Documents.Get(i, Token);
+            if Token.IsObject() then begin
+                Document := Token.AsObject();
+                if Document.Get('uuid', Token) and Token.IsValue() then
+                    if not Token.AsValue().IsNull() then
+                        if Token.AsValue().AsText() = DocumentUuid then
+                            exit(true);
+            end;
+        end;
+        exit(false);
+    end;
+
+    local procedure PopulateValidationFields(var Entry: Record "eInvoice Submission Log"; ResponseText: Text; var FailureReason: Text): Boolean
+    var
+        Setup: Record "eInvoiceSetup";
+        Response: JsonObject;
+        Document: JsonObject;
+        Token: JsonToken;
+        Documents: JsonArray;
+        Uuid: Text;
+        LongId: Text;
+        ValidationUrl: Text;
+        i: Integer;
+    begin
+        Clear(FailureReason);
+        if Entry.Status <> 'Valid' then
+            exit(true);
+        if IsMissingValidationValue(Entry."Document UUID") then begin
+            FailureReason := 'Document UUID is missing; the validation link cannot be matched.';
+            exit(false);
+        end;
+        if not Setup.Get('SETUP') then begin
+            FailureReason := 'e-Invoice Setup was not found.';
+            exit(false);
+        end;
+        if Entry.Environment <> Setup.Environment then begin
+            FailureReason := 'The submission environment does not match e-Invoice Setup.';
+            exit(false);
+        end;
+        if not Response.ReadFrom(ResponseText) then begin
+            FailureReason := 'The submission response is not valid JSON.';
+            exit(false);
+        end;
+        if not Response.Get('documentSummary', Token) or not Token.IsArray() then begin
+            FailureReason := 'The submission response does not contain a document summary.';
+            exit(false);
+        end;
+        Documents := Token.AsArray();
+        for i := 0 to Documents.Count() - 1 do begin
+            Documents.Get(i, Token);
+            if Token.IsObject() then begin
+                Document := Token.AsObject();
+                Uuid := '';
+                if Document.Get('uuid', Token) and Token.IsValue() then
+                    if not Token.AsValue().IsNull() then
+                        Uuid := Token.AsValue().AsText();
+                if Uuid = Entry."Document UUID" then begin
+                    if Document.Get('longId', Token) and Token.IsValue() then
+                        if not Token.AsValue().IsNull() then
+                            LongId := Token.AsValue().AsText();
+                    break;
+                end;
+            end;
+        end;
+        if IsMissingValidationValue(LongId) then begin
+            FailureReason := 'MyInvois did not return a usable Long ID for the matching document.';
+            exit(false);
+        end;
+        ValidationUrl := BuildValidationLink(Entry."Document UUID", LongId, Setup.Environment);
+        if (StrLen(LongId) > MaxStrLen(Entry."Long ID")) or
+           (StrLen(ValidationUrl) > MaxStrLen(Entry."Validation Link"))
+        then begin
+            FailureReason := 'The Long ID or validation link exceeds the available field length.';
+            exit(false);
+        end;
+        Entry."Long ID" := LongId;
+        Entry."Validation Link" := ValidationUrl;
+        exit(true);
+    end;
+
+    local procedure SynchronizePostedDocumentLink(Entry: Record "eInvoice Submission Log"; var FailureReason: Text): Boolean
+    var
+        SalesInvoice: Record "Sales Invoice Header";
+        SalesCreditMemo: Record "Sales Cr.Memo Header";
+    begin
+        Clear(FailureReason);
+        if Entry."Document Type" = '02' then begin
+            if not SalesCreditMemo.Get(Entry."Invoice No.") then begin
+                FailureReason := 'The posted credit memo was not found.';
+                exit(false);
+            end;
+            if (SalesCreditMemo."eInvoice Submission UID" <> Entry."Submission UID") or
+               (SalesCreditMemo."eInvoice UUID" <> Entry."Document UUID")
+            then begin
+                FailureReason := 'The posted credit memo identifiers do not match the submission log.';
+                exit(false);
+            end;
+            if StrLen(Entry."Validation Link") > MaxStrLen(SalesCreditMemo."eInv QR URL") then begin
+                FailureReason := 'The validation link exceeds the posted credit memo field length.';
+                exit(false);
+            end;
+            SalesCreditMemo."eInv QR URL" := Entry."Validation Link";
+            SalesCreditMemo."eInvoice QR URL" := Entry."Validation Link";
+            SalesCreditMemo.Modify();
+        end else begin
+            if not SalesInvoice.Get(Entry."Invoice No.") then begin
+                FailureReason := 'The posted invoice was not found.';
+                exit(false);
+            end;
+            if (SalesInvoice."eInvoice Submission UID" <> Entry."Submission UID") or
+               (SalesInvoice."eInvoice UUID" <> Entry."Document UUID")
+            then begin
+                FailureReason := 'The posted invoice identifiers do not match the submission log.';
+                exit(false);
+            end;
+            if StrLen(Entry."Validation Link") > MaxStrLen(SalesInvoice."eInv QR URL") then begin
+                FailureReason := 'The validation link exceeds the posted invoice field length.';
+                exit(false);
+            end;
+            SalesInvoice."eInv QR URL" := Entry."Validation Link";
+            SalesInvoice.Modify();
+        end;
+        exit(true);
+    end;
+
+    procedure UpdateValidationFromResponse(var Entry: Record "eInvoice Submission Log"; ResponseText: Text)
+    var
+        FailureReason: Text;
+    begin
+        if Entry.Status <> 'Valid' then
+            exit;
+        if not PopulateValidationFields(Entry, ResponseText, FailureReason) then begin
+            Entry."Error Message" := CopyStr('Validation link: ' + FailureReason, 1, MaxStrLen(Entry."Error Message"));
+            exit;
+        end;
+        if not SynchronizePostedDocumentLink(Entry, FailureReason) then
+            Entry."Error Message" := CopyStr('Validation link: ' + FailureReason, 1, MaxStrLen(Entry."Error Message"));
+    end;
+
+    local procedure IsMissingValidationValue(Value: Text): Boolean
+    begin
+        Value := DelChr(Value, '<>', ' ');
+        exit((Value = '') or (LowerCase(Value) = 'null'));
+    end;
+
     /// <summary>
     /// Get submission UID from LHDN API
     /// Simplified method to get just the submission UID from the API
@@ -1505,7 +1731,7 @@ codeunit 50312 "eInvoice Submission Status"
     end;    /// <summary>
             /// Log background job completion for tracking purposes
             /// </summary>
-    local procedure LogBackgroundJobCompletion(UpdatedCount: Integer; ProcessedCount: Integer)
+    local procedure LogBackgroundJobCompletion(UpdatedCount: Integer; ProcessedCount: Integer; WarningCount: Integer)
     var
         BackgroundLog: Record "eInvoice Submission Log";
         JobQueueLogEntry: Record "Job Queue Log Entry";
@@ -1524,8 +1750,8 @@ codeunit 50312 "eInvoice Submission Status"
         BackgroundLog."Last Updated" := CurrentDateTime;
         BackgroundLog."User ID" := UserId;
         BackgroundLog."Company Name" := CompanyName;
-        BackgroundLog."Error Message" := StrSubstNo('Background job completed. Processed: %1, Updated: %2',
-                                                   ProcessedCount, UpdatedCount);
+        BackgroundLog."Error Message" := StrSubstNo('Background job completed. Processed: %1, Updated: %2, Warnings: %3',
+                                                   ProcessedCount, UpdatedCount, WarningCount);
         BackgroundLog.Insert();
 
         // Also log to Job Queue Log Entry for system tracking
@@ -1542,7 +1768,8 @@ codeunit 50312 "eInvoice Submission Status"
         JobQueueLogEntry."Object Type to Run" := JobQueueLogEntry."Object Type to Run"::Codeunit;
         JobQueueLogEntry."Object ID to Run" := Codeunit::"eInvoice Submission Status";
         JobQueueLogEntry."Job Queue Category Code" := 'EINVOICE';
-        JobQueueLogEntry."Description" := StrSubstNo('eInvoice Status Refresh - Updated: %1, Processed: %2', UpdatedCount, ProcessedCount);
+        JobQueueLogEntry."Description" := StrSubstNo('eInvoice Status Refresh - Updated: %1, Processed: %2, Warnings: %3',
+            UpdatedCount, ProcessedCount, WarningCount);
         JobQueueLogEntry.Insert();
     end;
 
@@ -1554,10 +1781,9 @@ codeunit 50312 "eInvoice Submission Status"
     var
         SubmissionLog: Record "eInvoice Submission Log";
         SubmissionDetails: Text;
-        ApiSuccess: Boolean;
         UpdatedCount: Integer;
         ProcessedCount: Integer;
-        DocumentType: Text;
+        WarningCount: Integer;
         RawResponseText: Text;
     begin
         if not IsJotexCompany() then
@@ -1565,11 +1791,8 @@ codeunit 50312 "eInvoice Submission Status"
         UpdatedCount := 0;
         ProcessedCount := 0;
 
-        // Process entries that need status updates
-        // Priority: Submitted, In Progress, Partially Valid, Unknown statuses
-        // Skip: Valid and Invalid (final statuses that won't change)
         SubmissionLog.SetFilter("Submission UID", '<>%1', '');
-        SubmissionLog.SetFilter(Status, '%1|%2|%3|%4|%5', 'Submitted', 'In Progress', 'Partially Valid', 'Unknown', '');
+        SubmissionLog.SetFilter(Status, '%1|%2|%3|%4|%5|%6', 'Submitted', 'In Progress', 'Partially Valid', 'Unknown', '', 'Valid');
 
         if SubmissionLog.FindSet() then begin
             repeat
@@ -1578,36 +1801,51 @@ codeunit 50312 "eInvoice Submission Status"
                         'Skipped by background refresh: Submission UID is null. Verify the original submission.';
                     SubmissionLog."Last Updated" := CurrentDateTime;
                     SubmissionLog.Modify();
+                    WarningCount += 1;
                     continue;
                 end;
 
+                if (SubmissionLog.Status = 'Valid') and
+                   not IsMissingValidationValue(SubmissionLog."Long ID") and
+                   not IsMissingValidationValue(SubmissionLog."Validation Link") and
+                   not SubmissionLog."Error Message".StartsWith('Validation link:')
+                then
+                    continue;
+
                 ProcessedCount += 1;
-
-                // Use the direct status check method
-                ApiSuccess := CheckSubmissionStatus(SubmissionLog."Submission UID", SubmissionDetails, DocumentType, RawResponseText);
-
-                if ApiSuccess then begin
-                    SubmissionLog.Status := GetRequiredDocumentStatus(RawResponseText, SubmissionLog."Document UUID");
-                    SubmissionLog."Response Date" := CurrentDateTime;
+                if IsMissingValidationValue(SubmissionLog."Document UUID") then begin
+                    SubmissionLog."Error Message" := 'Validation link: Document UUID is missing; verify the original submission.';
                     SubmissionLog."Last Updated" := CurrentDateTime;
-                    SubmissionLog."Error Message" := CopyStr(StrSubstNo('Background refresh: %1. Method: %2',
-                                                                       SubmissionLog.Status,
-                                                                       SubmissionLog."Document UUID" <> '' ? 'Document-level UUID matching' : 'Document-level status'),
-                                                             1, MaxStrLen(SubmissionLog."Error Message"));
                     SubmissionLog.Modify();
-                    UpdatedCount += 1;
-                end else begin
-                    Error('Status refresh failed for submission %1: %2', SubmissionLog."Submission UID", SubmissionDetails);
+                    WarningCount += 1;
+                    continue;
+                end;
+                if not GetDocumentSubmissionPage(SubmissionLog, RawResponseText, SubmissionDetails) then begin
+                    SubmissionLog."Error Message" := CopyStr('Validation link: ' + SubmissionDetails, 1, MaxStrLen(SubmissionLog."Error Message"));
+                    SubmissionLog."Last Updated" := CurrentDateTime;
+                    SubmissionLog.Modify();
+                    WarningCount += 1;
+                    Sleep(4000);
+                    continue;
                 end;
 
-                // Add delay between requests to respect rate limits
-                Sleep(4000); // 4 second delay between requests
+                SubmissionLog.Status := GetRequiredDocumentStatus(RawResponseText, SubmissionLog."Document UUID");
+                SubmissionLog."Response Date" := CurrentDateTime;
+                SubmissionLog."Last Updated" := CurrentDateTime;
+                SubmissionLog."Error Message" := CopyStr(StrSubstNo('Background refresh: %1. Method: Document-level UUID matching',
+                    SubmissionLog.Status), 1, MaxStrLen(SubmissionLog."Error Message"));
+                UpdateValidationFromResponse(SubmissionLog, RawResponseText);
+                if SubmissionLog."Error Message".StartsWith('Validation link:') then
+                    WarningCount += 1;
+                SubmissionLog.Modify();
+                UpdatedCount += 1;
 
+                Sleep(4000);
             until SubmissionLog.Next() = 0;
         end;
 
         // Log the completion
-        LogBackgroundJobCompletion(UpdatedCount, ProcessedCount);
+        LogBackgroundJobCompletion(UpdatedCount, ProcessedCount, WarningCount);
     end;
 
     /// <summary>
@@ -1641,16 +1879,22 @@ codeunit 50312 "eInvoice Submission Status"
             SubmissionLogRec.SetRange("Submission UID", SubmissionUID);
             if not SubmissionLogRec.FindSet() then
                 Error('No submission log found for Submission UID %1.', SubmissionUID);
-            if not TryDirectApiCallForBackground(SubmissionUID, SubmissionDetails) then
-                Error('Status refresh failed for Submission UID %1: %2', SubmissionUID, SubmissionDetails);
-
             repeat
+                if IsMissingValidationValue(SubmissionLogRec."Document UUID") then
+                    Error('Cannot refresh submission %1: document UUID is missing.', SubmissionUID);
+                if not GetDocumentSubmissionPage(SubmissionLogRec, SubmissionDetails, LhdnStatus) then
+                    Error('Status refresh failed for Submission UID %1: %2', SubmissionUID, LhdnStatus);
                 LhdnStatus := GetRequiredDocumentStatus(SubmissionDetails, SubmissionLogRec."Document UUID");
                 SubmissionLogRec.Status := LhdnStatus;
                 SubmissionLogRec."Response Date" := CurrentDateTime;
                 SubmissionLogRec."Last Updated" := CurrentDateTime;
+                SubmissionLogRec."Error Message" := CopyStr(StrSubstNo('Background refresh: %1.', LhdnStatus),
+                    1, MaxStrLen(SubmissionLogRec."Error Message"));
+                UpdateValidationFromResponse(SubmissionLogRec, SubmissionDetails);
                 SubmissionLogRec.Modify();
-                SynchronizePostedSalesInvoiceStatus(SubmissionLogRec."Invoice No.", LhdnStatus);
+                if SubmissionLogRec."Document Type" <> '02' then
+                    SynchronizePostedSalesInvoiceStatus(SubmissionLogRec."Invoice No.", LhdnStatus);
+                Sleep(4000);
             until SubmissionLogRec.Next() = 0;
         end else if ParameterString.StartsWith('DATE_RANGE|') then begin
             PipePos := ParameterString.IndexOf('|');

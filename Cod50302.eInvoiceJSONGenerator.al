@@ -5048,6 +5048,12 @@ codeunit 50302 "eInvoice JSON Generator"
         if IsUpdate then begin
             ArchiveCurrentAttempt(SubmissionLog);
             SubmissionLog."Attempt Number" += 1;
+            if (SubmissionLog."Submission UID" <> CleanQuotesFromText(SubmissionUid)) or
+               (SubmissionLog."Document UUID" <> CleanQuotesFromText(DocumentUuid))
+            then begin
+                Clear(SubmissionLog."Long ID");
+                Clear(SubmissionLog."Validation Link");
+            end;
         end else begin
             SubmissionLog.Init();
             SubmissionLog."Entry No." := 0;
@@ -5834,7 +5840,12 @@ codeunit 50302 "eInvoice JSON Generator"
             exit(false);
 
         if SalesCrMemoHeader.Get(CreditMemoNo) then begin
-            SalesCrMemoHeader."eInvoice QR URL" := CopyStr(Url, 1, MaxStrLen(SalesCrMemoHeader."eInvoice QR URL"));
+            if (StrLen(Url) > MaxStrLen(SalesCrMemoHeader."eInvoice QR URL")) or
+               (StrLen(Url) > MaxStrLen(SalesCrMemoHeader."eInv QR URL"))
+            then
+                Error('The validation link exceeds the posted credit memo field length.');
+            SalesCrMemoHeader."eInvoice QR URL" := Url;
+            SalesCrMemoHeader."eInv QR URL" := Url;
             exit(SalesCrMemoHeader.Modify());
         end;
         exit(false);
@@ -7444,7 +7455,6 @@ codeunit 50302 "eInvoice JSON Generator"
         SubmissionStatus: Codeunit "eInvoice Submission Status";
         SubmissionDetails: Text;
         RawResponseText: Text;
-        DocumentType: Text;
     begin
         ExistingLog.SetRange("Invoice No.", SubmissionLog."Invoice No.");
         ExistingLog.SetRange("Submission UID", SubmissionLog."Submission UID");
@@ -7464,7 +7474,8 @@ codeunit 50302 "eInvoice JSON Generator"
             Error('Cannot backfill document %1: document UUID is missing.', SubmissionLog."Invoice No.");
         if not Setup.Get('SETUP') then
             Error('Cannot backfill document %1: e-Invoice Setup was not found.', SubmissionLog."Invoice No.");
-        if not SubmissionStatus.CheckSubmissionStatus(SubmissionLog."Submission UID", SubmissionDetails, DocumentType, RawResponseText) then
+        SubmissionLog.Environment := Setup.Environment;
+        if not SubmissionStatus.GetDocumentSubmissionPage(SubmissionLog, RawResponseText, SubmissionDetails) then
             Error('Cannot backfill document %1, submission %2: %3',
                 SubmissionLog."Invoice No.", SubmissionLog."Submission UID", SubmissionDetails);
         SubmissionLog.Status := CopyStr(SubmissionStatus.GetRequiredDocumentStatus(RawResponseText, SubmissionLog."Document UUID"),
@@ -7472,10 +7483,10 @@ codeunit 50302 "eInvoice JSON Generator"
         if not ParseLHDNResponseForBackfill(RawResponseText, SubmissionLog) then
             Error('Cannot backfill document %1: UUID %2 was not found in the returned submission page.',
                 SubmissionLog."Invoice No.", SubmissionLog."Document UUID");
-        SubmissionLog.Environment := Setup.Environment;
         SubmissionLog."Last Updated" := CurrentDateTime;
         SubmissionLog."User ID" := CopyStr(UserId, 1, MaxStrLen(SubmissionLog."User ID"));
         SubmissionLog."Company Name" := CopyStr(CompanyName, 1, MaxStrLen(SubmissionLog."Company Name"));
+        SubmissionStatus.UpdateValidationFromResponse(SubmissionLog, RawResponseText);
         SubmissionLog.Insert(true);
         Sleep(5000);
         exit(true);
