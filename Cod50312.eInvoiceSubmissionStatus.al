@@ -1573,6 +1573,14 @@ codeunit 50312 "eInvoice Submission Status"
 
         if SubmissionLog.FindSet() then begin
             repeat
+                if LowerCase(DelChr(SubmissionLog."Submission UID", '<>', ' ')) = 'null' then begin
+                    SubmissionLog."Error Message" :=
+                        'Skipped by background refresh: Submission UID is null. Verify the original submission.';
+                    SubmissionLog."Last Updated" := CurrentDateTime;
+                    SubmissionLog.Modify();
+                    continue;
+                end;
+
                 ProcessedCount += 1;
 
                 // Use the direct status check method
