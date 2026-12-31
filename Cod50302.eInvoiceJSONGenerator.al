@@ -3073,15 +3073,7 @@ codeunit 50302 "eInvoice JSON Generator"
                 GetJsonObjectKeys(ResponseJson),
                 CopyStr(LhdnResponse, 1, 500)));
 
-        // Extract submission UID with safe type conversion
-        // According to LHDN API docs: submissionUID is a String with 26 Latin alphanumeric symbols
-        if ResponseJson.Get('submissionUid', JsonToken) then
-            SubmissionUid := SafeJsonValueToText(JsonToken)
-        else if ResponseJson.Get('submissionUID', JsonToken) then
-            // Try alternative casing as per LHDN documentation
-            SubmissionUid := SafeJsonValueToText(JsonToken)
-        else
-            SubmissionUid := 'N/A';
+        SubmissionUid := GetSubmissionUidFromResponse(ResponseJson);
 
         // Process accepted documents
         AcceptedCount := 0;
@@ -3099,6 +3091,9 @@ codeunit 50302 "eInvoice JSON Generator"
             RejectedArray := JsonToken.AsArray();
             RejectedCount := RejectedArray.Count;
         end;
+        if (AcceptedCount > 0) and (SubmissionUid = '') then
+            Session.LogMessage('EINVUID01', 'MyInvois accepted a document without a usable submission UID; reconcile the original response before resubmitting.',
+                Verbosity::Warning, DataClassification::SystemMetadata, TelemetryScope::ExtensionPublisher, '', '');
 
         // Build success message with proper formatting
         if (AcceptedCount > 0) and (RejectedCount = 0) then begin
@@ -3475,7 +3470,7 @@ codeunit 50302 "eInvoice JSON Generator"
         InvoiceCodeNumber: Text;
     begin
         // Update the submission UID
-        if SubmissionUid <> '' then begin
+        if (SubmissionUid <> '') or (AcceptedCount > 0) then begin
             SalesInvoiceHeader."eInvoice Submission UID" := CopyStr(CleanQuotesFromText(SubmissionUid), 1, MaxStrLen(SalesInvoiceHeader."eInvoice Submission UID"));
         end;
 
@@ -4202,6 +4197,25 @@ codeunit 50302 "eInvoice JSON Generator"
         end else begin
             exit('Unknown');
         end;
+    end;
+
+    local procedure GetSubmissionUidFromResponse(Response: JsonObject): Text
+    var
+        Token: JsonToken;
+        SubmissionUid: Text;
+        SubmissionStatus: Codeunit "eInvoice Submission Status";
+    begin
+        if not Response.Get('submissionUid', Token) then
+            if not Response.Get('submissionUID', Token) then
+                exit('');
+        if not Token.IsValue() then
+            exit('');
+        if Token.AsValue().IsNull() then
+            exit('');
+        SubmissionUid := Token.AsValue().AsText();
+        if not SubmissionStatus.ValidateSubmissionUid(SubmissionUid) then
+            exit('');
+        exit(SubmissionUid);
     end;
 
 
@@ -5662,15 +5676,7 @@ codeunit 50302 "eInvoice JSON Generator"
                 GetJsonObjectKeys(ResponseJson),
                 CopyStr(LhdnResponse, 1, 500)));
 
-        // Extract submission UID with safe type conversion
-        // According to LHDN API docs: submissionUID is a String with 26 Latin alphanumeric symbols
-        if ResponseJson.Get('submissionUid', JsonToken) then
-            SubmissionUid := SafeJsonValueToText(JsonToken)
-        else if ResponseJson.Get('submissionUID', JsonToken) then
-            // Try alternative casing as per LHDN documentation
-            SubmissionUid := SafeJsonValueToText(JsonToken)
-        else
-            SubmissionUid := 'N/A';
+        SubmissionUid := GetSubmissionUidFromResponse(ResponseJson);
 
         // Process accepted documents
         AcceptedCount := 0;
@@ -5688,6 +5694,9 @@ codeunit 50302 "eInvoice JSON Generator"
             RejectedArray := JsonToken.AsArray();
             RejectedCount := RejectedArray.Count;
         end;
+        if (AcceptedCount > 0) and (SubmissionUid = '') then
+            Session.LogMessage('EINVUID01', 'MyInvois accepted a document without a usable submission UID; reconcile the original response before resubmitting.',
+                Verbosity::Warning, DataClassification::SystemMetadata, TelemetryScope::ExtensionPublisher, '', '');
 
         // Build success message with proper formatting
         if (AcceptedCount > 0) and (RejectedCount = 0) then begin
@@ -5765,6 +5774,11 @@ codeunit 50302 "eInvoice JSON Generator"
         // Use the public procedure with proper permissions to update the credit memo
         if not UpdateCreditMemoWithLhdnData(SalesCrMemoHeader."No.", SubmissionUid, Uuid, ValidationStatus) then begin
             Message('Warning: Could not save LHDN response data to credit memo record.');
+        end;
+        if (AcceptedCount > 0) and (SubmissionUid = '') then begin
+            SalesCrMemoHeader.Get(SalesCrMemoHeader."No.");
+            SalesCrMemoHeader."eInvoice Submission UID" := '';
+            SalesCrMemoHeader.Modify();
         end;
 
         // Log the submission to the submission log table
@@ -7380,210 +7394,96 @@ codeunit 50302 "eInvoice JSON Generator"
         SalesInvoiceHeader: Record "Sales Invoice Header";
         SalesCrMemoHeader: Record "Sales Cr.Memo Header";
         SubmissionLog: Record "eInvoice Submission Log";
-        SubmissionStatusCU: Codeunit "eInvoice Submission Status";
-        SubmissionDetails: Text;
-        DocumentType: Text;
-        DateTimeReceived: DateTime;
-        DateTimeIssued: DateTime;
-        DateTimeValidated: DateTime;
-        CancelDateTime: DateTime;
-        IssuerName: Text;
-        ReceiverName: Text;
-        TotalPayableAmount: Decimal;
         CreatedCount: Integer;
         SkippedCount: Integer;
-        ErrorCount: Integer;
     begin
-        CreatedCount := 0;
-        SkippedCount := 0;
-        ErrorCount := 0;
-
-        // Process Sales Invoices
         SalesInvoiceHeader.SetFilter("eInvoice Submission UID", '<>%1', '');
         if SalesInvoiceHeader.FindSet() then begin
             repeat
-                // Check if log entry exists
-                SubmissionLog.Reset();
-                SubmissionLog.SetRange("Invoice No.", SalesInvoiceHeader."No.");
-                SubmissionLog.SetRange("Submission UID", SalesInvoiceHeader."eInvoice Submission UID");
-
-                if SubmissionLog.IsEmpty then begin
-                    // Call LHDN API to get submission details
-                    Clear(DateTimeReceived);
-                    Clear(DateTimeIssued);
-                    Clear(DateTimeValidated);
-                    Clear(CancelDateTime);
-                    Clear(IssuerName);
-                    Clear(ReceiverName);
-                    Clear(TotalPayableAmount);
-
-                    if SubmissionStatusCU.CheckSubmissionStatus(
-                        SalesInvoiceHeader."eInvoice Submission UID",
-                        SubmissionDetails,
-                        DocumentType) then begin
-
-                        // Parse the API response
-                        if ParseLHDNResponseForBackfill(
-                            SubmissionDetails,
-                            SalesInvoiceHeader."eInvoice UUID",
-                            DateTimeReceived,
-                            DateTimeIssued,
-                            DateTimeValidated,
-                            CancelDateTime,
-                            IssuerName,
-                            ReceiverName,
-                            TotalPayableAmount) then begin
-
-                            // Create submission log entry
-                            SubmissionLog.Init();
-                            SubmissionLog."Entry No." := 0; // Auto-inrement
-                            SubmissionLog."Invoice No." := SalesInvoiceHeader."No.";
-                            SubmissionLog."Submission UID" := SalesInvoiceHeader."eInvoice Submission UID";
-                            SubmissionLog."Document UUID" := SalesInvoiceHeader."eInvoice UUID";
-                            SubmissionLog."Customer No." := SalesInvoiceHeader."Sell-to Customer No.";
-                            SubmissionLog."Customer Name" := IssuerName; // From LHDN
-                            SubmissionLog.Status := SalesInvoiceHeader."eInvoice Validation Status";
-                            SubmissionLog."Submission Date" := DateTimeReceived; // When LHDN received
-                            SubmissionLog."Response Date" := DateTimeValidated; // When LHDN validated
-                            SubmissionLog."Posting Date" := SalesInvoiceHeader."Posting Date";
-                            SubmissionLog."Amount Including VAT" := TotalPayableAmount; // From LHDN
-
-                            if CancelDateTime <> 0DT then
-                                SubmissionLog."Cancellation Date" := CancelDateTime; // If cancelled
-
-                            if SubmissionLog.Insert(true) then
-                                CreatedCount += 1
-                            else
-                                ErrorCount += 1;
-                        end else begin
-                            ErrorCount += 1;
-                        end;
-                    end else begin
-                        ErrorCount += 1;
-                    end;
-
-                    // Rate limiting: Wait 5 seconds between API calls (LHDN: 300 RPM = 5 req/sec max)
-                    Sleep(5000);
-                end else begin
+                Clear(SubmissionLog);
+                SubmissionLog.Init();
+                SubmissionLog."Invoice No." := SalesInvoiceHeader."No.";
+                SubmissionLog."Submission UID" := SalesInvoiceHeader."eInvoice Submission UID";
+                SubmissionLog."Document UUID" := SalesInvoiceHeader."eInvoice UUID";
+                SubmissionLog."Document Type" := SalesInvoiceHeader."eInvoice Document Type";
+                SubmissionLog."Customer No." := SalesInvoiceHeader."Sell-to Customer No.";
+                SubmissionLog."Customer Name" := CopyStr(SalesInvoiceHeader."Sell-to Customer Name", 1, MaxStrLen(SubmissionLog."Customer Name"));
+                SubmissionLog."Posting Date" := SalesInvoiceHeader."Posting Date";
+                if BackfillSubmissionLog(SubmissionLog) then
+                    CreatedCount += 1
+                else
                     SkippedCount += 1;
-                end;
             until SalesInvoiceHeader.Next() = 0;
         end;
 
-        // Process Credit Memos
         SalesCrMemoHeader.SetFilter("eInvoice Submission UID", '<>%1', '');
         if SalesCrMemoHeader.FindSet() then begin
             repeat
-                // Check if log entry exists
-                SubmissionLog.Reset();
-                SubmissionLog.SetRange("Invoice No.", SalesCrMemoHeader."No.");
-                SubmissionLog.SetRange("Submission UID", SalesCrMemoHeader."eInvoice Submission UID");
-
-                if SubmissionLog.IsEmpty then begin
-                    // Call LHDN API to get submission details
-                    Clear(DateTimeReceived);
-                    Clear(DateTimeIssued);
-                    Clear(DateTimeValidated);
-                    Clear(CancelDateTime);
-                    Clear(IssuerName);
-                    Clear(ReceiverName);
-                    Clear(TotalPayableAmount);
-
-                    if SubmissionStatusCU.CheckSubmissionStatus(
-                        SalesCrMemoHeader."eInvoice Submission UID",
-                        SubmissionDetails,
-                        DocumentType) then begin
-
-                        // Parse the API response
-                        if ParseLHDNResponseForBackfill(
-                            SubmissionDetails,
-                            SalesCrMemoHeader."eInvoice UUID",
-                            DateTimeReceived,
-                            DateTimeIssued,
-                            DateTimeValidated,
-                            CancelDateTime,
-                            IssuerName,
-                            ReceiverName,
-                            TotalPayableAmount) then begin
-
-                            // Create submission log entry
-                            SubmissionLog.Init();
-                            SubmissionLog."Entry No." := 0; // Auto-increment
-                            SubmissionLog."Invoice No." := SalesCrMemoHeader."No.";
-                            SubmissionLog."Submission UID" := SalesCrMemoHeader."eInvoice Submission UID";
-                            SubmissionLog."Document UUID" := SalesCrMemoHeader."eInvoice UUID";
-                            SubmissionLog."Customer No." := SalesCrMemoHeader."Sell-to Customer No.";
-                            SubmissionLog."Customer Name" := IssuerName; // From LHDN
-                            SubmissionLog.Status := SalesCrMemoHeader."eInvoice Validation Status";
-                            SubmissionLog."Submission Date" := DateTimeReceived; // From LHDN
-                            SubmissionLog."Response Date" := DateTimeValidated; // From LHDN
-                            SubmissionLog."Posting Date" := SalesCrMemoHeader."Posting Date";
-                            SubmissionLog."Amount Including VAT" := TotalPayableAmount; // From LHDN
-
-                            if CancelDateTime <> 0DT then
-                                SubmissionLog."Cancellation Date" := CancelDateTime;
-
-                            if SubmissionLog.Insert(true) then
-                                CreatedCount += 1
-                            else
-                                ErrorCount += 1;
-                        end else begin
-                            ErrorCount += 1;
-                        end;
-                    end else begin
-                        ErrorCount += 1;
-                    end;
-
-                    // Rate limiting: Wait 5 seconds between API calls
-                    Sleep(5000);
-                end else begin
+                Clear(SubmissionLog);
+                SubmissionLog.Init();
+                SubmissionLog."Invoice No." := SalesCrMemoHeader."No.";
+                SubmissionLog."Submission UID" := SalesCrMemoHeader."eInvoice Submission UID";
+                SubmissionLog."Document UUID" := SalesCrMemoHeader."eInvoice UUID";
+                SubmissionLog."Document Type" := SalesCrMemoHeader."eInvoice Document Type";
+                SubmissionLog."Customer No." := SalesCrMemoHeader."Sell-to Customer No.";
+                SubmissionLog."Customer Name" := CopyStr(SalesCrMemoHeader."Sell-to Customer Name", 1, MaxStrLen(SubmissionLog."Customer Name"));
+                SubmissionLog."Posting Date" := SalesCrMemoHeader."Posting Date";
+                if BackfillSubmissionLog(SubmissionLog) then
+                    CreatedCount += 1
+                else
                     SkippedCount += 1;
-                end;
             until SalesCrMemoHeader.Next() = 0;
         end;
-
-        // CHANGED: Use LogMessage instead of Message for Job Queue compatibility
-        if CreatedCount > 0 then begin
-            // This works in both UI and Job Queue contexts
-            LogMessage(StrSubstNo('Backfill Complete: Created %1, Skipped %2, Errors %3',
-                CreatedCount, SkippedCount, ErrorCount));
-
-            // Run consolidation once after backfilling all invoices
-            // This will process all invoices in bulk
-            LogMessage('Running consolidation to merge duplicate entries...');
-            RunBulkConsolidation();
-        end;
+        Message('Backfill complete. Created: %1, skipped: %2.', CreatedCount, SkippedCount);
     end;
 
-    local procedure RunBulkConsolidation()
+    local procedure BackfillSubmissionLog(var SubmissionLog: Record "eInvoice Submission Log"): Boolean
     var
-        LogConsolidation: Codeunit "eInvoice Log Consolidation";
+        ExistingLog: Record "eInvoice Submission Log";
+        Setup: Record "eInvoiceSetup";
+        SubmissionStatus: Codeunit "eInvoice Submission Status";
+        SubmissionDetails: Text;
+        RawResponseText: Text;
+        DocumentType: Text;
     begin
-        LogConsolidation.ConsolidateDuplicateSubmissionLogs();
-    end;
-
-    /// <summary>
-    /// Helper to log messages in both UI and Job Queue contexts
-    /// </summary>
-    local procedure LogMessage(MessageText: Text)
-    begin
-        // Try to show message if in UI context, otherwise silently log
-        if GuiAllowed then
-            Message(MessageText)
-        // In background session: Message calls are ignored, execution continues normally
-        // Results can be viewed by checking submission log entries after completion
+        ExistingLog.SetRange("Invoice No.", SubmissionLog."Invoice No.");
+        ExistingLog.SetRange("Submission UID", SubmissionLog."Submission UID");
+        if SubmissionLog."Document Type" <> '' then
+            ExistingLog.SetRange("Document Type", SubmissionLog."Document Type");
+        if not ExistingLog.IsEmpty() then
+            exit(false);
+        ExistingLog.Reset();
+        ExistingLog.SetRange("Invoice No.", SubmissionLog."Invoice No.");
+        if SubmissionLog."Document Type" <> '' then
+            ExistingLog.SetRange("Document Type", SubmissionLog."Document Type");
+        ExistingLog.SetFilter(Status, '<>%1&<>%2', 'Cancelled', 'Archived');
+        if not ExistingLog.IsEmpty() then
+            Error('Cannot backfill document %1: an active submission log already exists with a different UID.',
+                SubmissionLog."Invoice No.");
+        if (SubmissionLog."Document UUID" = '') or (LowerCase(SubmissionLog."Document UUID") = 'null') then
+            Error('Cannot backfill document %1: document UUID is missing.', SubmissionLog."Invoice No.");
+        if not Setup.Get('SETUP') then
+            Error('Cannot backfill document %1: e-Invoice Setup was not found.', SubmissionLog."Invoice No.");
+        if not SubmissionStatus.CheckSubmissionStatus(SubmissionLog."Submission UID", SubmissionDetails, DocumentType, RawResponseText) then
+            Error('Cannot backfill document %1, submission %2: %3',
+                SubmissionLog."Invoice No.", SubmissionLog."Submission UID", SubmissionDetails);
+        SubmissionLog.Status := CopyStr(SubmissionStatus.GetRequiredDocumentStatus(RawResponseText, SubmissionLog."Document UUID"),
+            1, MaxStrLen(SubmissionLog.Status));
+        if not ParseLHDNResponseForBackfill(RawResponseText, SubmissionLog) then
+            Error('Cannot backfill document %1: UUID %2 was not found in the returned submission page.',
+                SubmissionLog."Invoice No.", SubmissionLog."Document UUID");
+        SubmissionLog.Environment := Setup.Environment;
+        SubmissionLog."Last Updated" := CurrentDateTime;
+        SubmissionLog."User ID" := CopyStr(UserId, 1, MaxStrLen(SubmissionLog."User ID"));
+        SubmissionLog."Company Name" := CopyStr(CompanyName, 1, MaxStrLen(SubmissionLog."Company Name"));
+        SubmissionLog.Insert(true);
+        Sleep(5000);
+        exit(true);
     end;
 
     local procedure ParseLHDNResponseForBackfill(
         ResponseText: Text;
-        DocumentUUID: Text;
-        var DateTimeReceived: DateTime;
-        var DateTimeIssued: DateTime;
-        var DateTimeValidated: DateTime;
-        var CancelDateTime: DateTime;
-        var IssuerName: Text;
-        var ReceiverName: Text;
-        var TotalPayableAmount: Decimal): Boolean
+        var SubmissionLog: Record "eInvoice Submission Log"): Boolean
     var
         JsonObject: JsonObject;
         JsonToken: JsonToken;
@@ -7595,9 +7495,9 @@ codeunit 50302 "eInvoice JSON Generator"
         if not JsonObject.ReadFrom(ResponseText) then
             exit(false);
 
-        // Get submission-level dateTimeReceived
-        if JsonObject.Get('dateTimeReceived', JsonToken) then
-            Evaluate(DateTimeReceived, JsonToken.AsValue().AsText());
+        SubmissionLog."Submission Date" := ReadOptionalBackfillDateTime(JsonObject, 'dateTimeReceived');
+        if SubmissionLog."Submission Date" = 0DT then
+            Error('The submission response is missing dateTimeReceived.');
 
         // Find the specific document in documentSummary array
         if JsonObject.Get('documentSummary', JsonToken) and JsonToken.IsArray() then begin
@@ -7608,25 +7508,16 @@ codeunit 50302 "eInvoice JSON Generator"
                 if JsonToken.IsObject() then begin
                     DocumentJson := JsonToken.AsObject();
 
-                    // Check if this is our document
-                    if DocumentJson.Get('uuid', JsonToken) then
-                        UuidValue := JsonToken.AsValue().AsText();
+                    UuidValue := '';
+                    if DocumentJson.Get('uuid', JsonToken) and JsonToken.IsValue() then
+                        if not JsonToken.AsValue().IsNull() then
+                            UuidValue := JsonToken.AsValue().AsText();
 
-                    if UuidValue = DocumentUUID then begin
-                        // Extract all fields
-                        if DocumentJson.Get('dateTimeIssued', JsonToken) then
-                            Evaluate(DateTimeIssued, JsonToken.AsValue().AsText());
-                        if DocumentJson.Get('dateTimeValidated', JsonToken) then
-                            Evaluate(DateTimeValidated, JsonToken.AsValue().AsText());
-                        if DocumentJson.Get('cancelDateTime', JsonToken) then
-                            Evaluate(CancelDateTime, JsonToken.AsValue().AsText());
-                        if DocumentJson.Get('issuerName', JsonToken) then
-                            IssuerName := JsonToken.AsValue().AsText();
-                        if DocumentJson.Get('receiverName', JsonToken) then
-                            ReceiverName := JsonToken.AsValue().AsText();
-                        if DocumentJson.Get('totalPayableAmount', JsonToken) then
-                            TotalPayableAmount := JsonToken.AsValue().AsDecimal();
-
+                    if UuidValue = SubmissionLog."Document UUID" then begin
+                        SubmissionLog."Response Date" := ReadOptionalBackfillDateTime(DocumentJson, 'dateTimeValidated');
+                        SubmissionLog."Cancellation Date" := ReadOptionalBackfillDateTime(DocumentJson, 'cancelDateTime');
+                        SubmissionLog.Amount := ReadRequiredBackfillAmount(DocumentJson, 'totalExcludingTax');
+                        SubmissionLog."Amount Including VAT" := ReadRequiredBackfillAmount(DocumentJson, 'totalPayableAmount');
                         exit(true);
                     end;
                 end;
@@ -7634,6 +7525,35 @@ codeunit 50302 "eInvoice JSON Generator"
         end;
 
         exit(false);
+    end;
+
+    local procedure ReadOptionalBackfillDateTime(Source: JsonObject; PropertyName: Text): DateTime
+    var
+        Token: JsonToken;
+        ValueText: Text;
+        ParsedValue: DateTime;
+    begin
+        if not Source.Get(PropertyName, Token) then
+            exit(0DT);
+        if not Token.IsValue() then
+            Error('Invalid date/time value for %1.', PropertyName);
+        if Token.AsValue().IsNull() then
+            exit(0DT);
+        ValueText := Token.AsValue().AsText();
+        if not Evaluate(ParsedValue, ValueText, 9) then
+            Error('Invalid date/time for %1: %2.', PropertyName, ValueText);
+        exit(ParsedValue);
+    end;
+
+    local procedure ReadRequiredBackfillAmount(Source: JsonObject; PropertyName: Text): Decimal
+    var
+        Token: JsonToken;
+    begin
+        if not Source.Get(PropertyName, Token) or not Token.IsValue() then
+            Error('The submission response is missing amount %1.', PropertyName);
+        if Token.AsValue().IsNull() then
+            Error('The submission response is missing amount %1.', PropertyName);
+        exit(Token.AsValue().AsDecimal());
     end;
 
     local procedure AutoConsolidateSubmissionLog(InvoiceNo: Code[20]; DocType: Code[20])

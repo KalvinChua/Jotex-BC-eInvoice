@@ -1,5 +1,6 @@
 codeunit 50312 "eInvoice Submission Status"
 {
+    TableNo = "Job Queue Entry";
     Permissions = tabledata "eInvoiceSetup" = R,
                   tabledata "eInvoice Submission Log" = RIMD,
                   tabledata "Sales Invoice Header" = RIMD,
@@ -26,7 +27,7 @@ codeunit 50312 "eInvoice Submission Status"
     trigger OnRun()
     begin
         // Handle background status refresh from job queue with enhanced error handling
-        ProcessBackgroundStatusRefreshSafe();
+        ProcessBackgroundStatusRefreshSafe(Rec);
     end;
 
     /// <summary>
@@ -36,6 +37,13 @@ codeunit 50312 "eInvoice Submission Status"
     /// Enhanced with context restriction handling and proper pagination
     /// </summary>
     procedure CheckSubmissionStatus(SubmissionUid: Text; var SubmissionDetails: Text; var DocumentType: Text): Boolean
+    var
+        RawResponseText: Text;
+    begin
+        exit(CheckSubmissionStatus(SubmissionUid, SubmissionDetails, DocumentType, RawResponseText));
+    end;
+
+    procedure CheckSubmissionStatus(SubmissionUid: Text; var SubmissionDetails: Text; var DocumentType: Text; var RawResponseText: Text): Boolean
     var
         HttpClient: HttpClient;
         HttpResponseMessage: HttpResponseMessage;
@@ -53,11 +61,13 @@ codeunit 50312 "eInvoice Submission Status"
         DocumentCount: Integer;
         DateTimeReceived: Text;
     begin
+        Clear(SubmissionDetails);
+        Clear(DocumentType);
+        Clear(RawResponseText);
         if not IsJotexCompany() then begin
             SubmissionDetails := 'Operation not permitted. This e-Invoice feature is enabled only for JOTEX SDN BHD.';
             exit(false);
         end;
-        SubmissionDetails := '';
         CorrelationId := CreateGuid();
 
         // Validate input parameters
@@ -106,7 +116,6 @@ codeunit 50312 "eInvoice Submission Status"
 
         RequestMessage.GetHeaders(Headers);
         Headers.Add('Authorization', StrSubstNo('Bearer %1', AccessToken));
-        Headers.Add('Content-Type', 'application/json; charset=utf-8');
         Headers.Add('Accept', 'application/json');
         Headers.Add('Accept-Language', 'en');
         Headers.Add('User-Agent', 'BusinessCentral-eInvoice/2.0');
@@ -231,6 +240,7 @@ codeunit 50312 "eInvoice Submission Status"
                                           DocumentCount,
                                           DateTimeReceived,
                                           SubmissionDetails);
+            RawResponseText := ResponseText;
             exit(true);
         end else begin
             // If parsing fails, return raw response with better formatting
@@ -243,7 +253,7 @@ codeunit 50312 "eInvoice Submission Status"
                                           '- Invalid JSON response\\\\' +
                                           'Please check LHDN API documentation for updates.',
                                           CorrelationId, ResponseText);
-            exit(true);
+            exit(false);
         end;
     end;
 
@@ -481,7 +491,6 @@ codeunit 50312 "eInvoice Submission Status"
         RequestMessage.SetRequestUri(Url);
         RequestMessage.GetHeaders(Headers);
         Headers.Add('Authorization', StrSubstNo('Bearer %1', AccessToken));
-        Headers.Add('Content-Type', 'application/json; charset=utf-8');
         Headers.Add('Accept', 'application/json');
         Headers.Add('Accept-Language', 'en');
         Headers.Add('User-Agent', 'BusinessCentral-eInvoice/2.0');
@@ -766,8 +775,9 @@ codeunit 50312 "eInvoice Submission Status"
                         DateTimeIssued := CleanQuotesFromText(SafeJsonValueToText(JsonToken));
                     if DocumentJson.Get('dateTimeValidated', JsonToken) then
                         DateTimeValidated := CleanQuotesFromText(SafeJsonValueToText(JsonToken));
-                    if DocumentJson.Get('totalPayableAmount', JsonToken) then
-                        TotalPayableAmount := Format(JsonToken.AsValue().AsDecimal());
+                    if DocumentJson.Get('totalPayableAmount', JsonToken) and JsonToken.IsValue() then
+                        if not JsonToken.AsValue().IsNull() then
+                            TotalPayableAmount := Format(JsonToken.AsValue().AsDecimal());
                     if DocumentJson.Get('longId', JsonToken) then
                         LongId := CleanQuotesFromText(SafeJsonValueToText(JsonToken));
                     if DocumentJson.Get('documentStatusReason', JsonToken) then
@@ -927,7 +937,6 @@ codeunit 50312 "eInvoice Submission Status"
             RequestMessage.SetRequestUri(Url);
             RequestMessage.GetHeaders(Headers);
             Headers.Add('Authorization', StrSubstNo('Bearer %1', AccessToken));
-            Headers.Add('Content-Type', 'application/json; charset=utf-8');
             Headers.Add('Accept', 'application/json');
             Headers.Add('Accept-Language', 'en');
             Headers.Add('User-Agent', 'BusinessCentral-eInvoice/2.0');
@@ -1218,7 +1227,7 @@ codeunit 50312 "eInvoice Submission Status"
     /// <summary>
     /// Validate submission UID format according to LHDN standards
     /// </summary>
-    local procedure ValidateSubmissionUid(SubmissionUid: Text): Boolean
+    procedure ValidateSubmissionUid(SubmissionUid: Text): Boolean
     var
         ValidChars: Text;
         i: Integer;
@@ -1549,6 +1558,7 @@ codeunit 50312 "eInvoice Submission Status"
         UpdatedCount: Integer;
         ProcessedCount: Integer;
         DocumentType: Text;
+        RawResponseText: Text;
     begin
         if not IsJotexCompany() then
             exit;
@@ -1566,14 +1576,10 @@ codeunit 50312 "eInvoice Submission Status"
                 ProcessedCount += 1;
 
                 // Use the direct status check method
-                ApiSuccess := CheckSubmissionStatus(SubmissionLog."Submission UID", SubmissionDetails, DocumentType);
+                ApiSuccess := CheckSubmissionStatus(SubmissionLog."Submission UID", SubmissionDetails, DocumentType, RawResponseText);
 
                 if ApiSuccess then begin
-                    // Update the log entry with current status from LHDN using Document UUID for precise matching
-                    if SubmissionLog."Document UUID" <> '' then
-                        SubmissionLog.Status := ExtractDocumentStatusFromJson(SubmissionDetails, SubmissionLog."Document UUID")
-                    else
-                        SubmissionLog.Status := ExtractDocumentStatusFromJson(SubmissionDetails);
+                    SubmissionLog.Status := GetRequiredDocumentStatus(RawResponseText, SubmissionLog."Document UUID");
                     SubmissionLog."Response Date" := CurrentDateTime;
                     SubmissionLog."Last Updated" := CurrentDateTime;
                     SubmissionLog."Error Message" := CopyStr(StrSubstNo('Background refresh: %1. Method: %2',
@@ -1583,10 +1589,7 @@ codeunit 50312 "eInvoice Submission Status"
                     SubmissionLog.Modify();
                     UpdatedCount += 1;
                 end else begin
-                    // Log the error but continue processing
-                    SubmissionLog."Error Message" := CopyStr(SubmissionDetails, 1, MaxStrLen(SubmissionLog."Error Message"));
-                    SubmissionLog."Last Updated" := CurrentDateTime;
-                    SubmissionLog.Modify();
+                    Error('Status refresh failed for submission %1: %2', SubmissionLog."Submission UID", SubmissionDetails);
                 end;
 
                 // Add delay between requests to respect rate limits
@@ -1604,17 +1607,14 @@ codeunit 50312 "eInvoice Submission Status"
     /// This procedure is called by the Job Queue to process status refresh in the background
     /// If HTTP restrictions apply even in job queue context, it will log the issue and provide guidance
     /// </summary>
-    procedure ProcessBackgroundStatusRefreshSafe()
+    procedure ProcessBackgroundStatusRefreshSafe(JobQueueEntry: Record "Job Queue Entry")
     var
-        JobQueueEntry: Record "Job Queue Entry";
         SubmissionLogRec: Record "eInvoice Submission Log";
         ParameterString: Text;
         SubmissionUID: Text;
         SubmissionDetails: Text;
         LhdnStatus: Text;
         PipePos: Integer;
-        ErrorLogEntry: Record "eInvoice Submission Log";
-        // Variables for DATE_RANGE parameter parsing
         FromText: Text;
         ToText: Text;
         SecondPipe: Integer;
@@ -1622,75 +1622,45 @@ codeunit 50312 "eInvoice Submission Status"
         ToDate: Date;
     begin
         if not IsJotexCompany() then
-            exit;
-        // Find the current job queue entry to get parameters
-        JobQueueEntry.SetRange("Object ID to Run", Codeunit::"eInvoice Submission Status");
-        JobQueueEntry.SetRange(Status, JobQueueEntry.Status::"In Process");
-        if JobQueueEntry.FindFirst() then begin
-            ParameterString := JobQueueEntry."Parameter String";
+            Error('e-Invoice status refresh is enabled only for JOTEX SDN BHD.');
 
-            // Check if this is a single submission refresh
-            if ParameterString.StartsWith('REFRESH_SINGLE|') then begin
-                PipePos := ParameterString.IndexOf('|');
-                if PipePos > 0 then begin
-                    SubmissionUID := CopyStr(ParameterString, PipePos + 1);
+        ParameterString := JobQueueEntry."Parameter String";
+        if ParameterString.StartsWith('REFRESH_SINGLE|') then begin
+            SubmissionUID := CopyStr(ParameterString, StrLen('REFRESH_SINGLE|') + 1);
+            if not ValidateSubmissionUid(SubmissionUID) then
+                Error('Cannot refresh status: invalid Submission UID "%1".', SubmissionUID);
 
-                    // Find and refresh the specific submission
-                    SubmissionLogRec.SetRange("Submission UID", SubmissionUID);
-                    if SubmissionLogRec.FindFirst() then begin
-                        // Try the API call with enhanced error handling
-                        if TryDirectApiCallForBackground(SubmissionUID, SubmissionDetails) then begin
-                            // Extract status using Document UUID for precise matching when available
-                            if SubmissionLogRec."Document UUID" <> '' then
-                                LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails, SubmissionLogRec."Document UUID")
-                            else
-                                LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails);
+            SubmissionLogRec.SetRange("Submission UID", SubmissionUID);
+            if not SubmissionLogRec.FindSet() then
+                Error('No submission log found for Submission UID %1.', SubmissionUID);
+            if not TryDirectApiCallForBackground(SubmissionUID, SubmissionDetails) then
+                Error('Status refresh failed for Submission UID %1: %2', SubmissionUID, SubmissionDetails);
 
-                            SubmissionLogRec.Status := LhdnStatus;
-                            SubmissionLogRec."Response Date" := CurrentDateTime;
-                            SubmissionLogRec."Last Updated" := CurrentDateTime;
-                            SubmissionLogRec."Error Message" := StrSubstNo('Background refresh completed at %1',
-                                                                          Format(CurrentDateTime, 0, '<Day,2>/<Month,2>/<Year4> <Hours24,2>:<Minutes,2>'));
-                            SubmissionLogRec.Modify();
-
-                            // Synchronize the Posted Sales Invoice status
-                            SynchronizePostedSalesInvoiceStatus(SubmissionLogRec."Invoice No.", LhdnStatus);
-                        end else begin
-                            // Even background job context has restrictions - log this issue
-                            SubmissionLogRec."Error Message" := CopyStr(StrSubstNo('Background refresh failed due to HTTP context restrictions. Environment may have strict HTTP policies. Last attempted: %1',
-                                                                      Format(CurrentDateTime, 0, '<Day,2>/<Month,2>/<Year4> <Hours24,2>:<Minutes,2>')),
-                                                                      1, MaxStrLen(SubmissionLogRec."Error Message"));
-                            SubmissionLogRec."Last Updated" := CurrentDateTime;
-                            SubmissionLogRec.Modify();
-
-                            // Create an error log entry to track this issue
-                            CreateContextRestrictionErrorLog(SubmissionUID, 'Job Queue context also restricted');
-                        end;
-                    end;
-                end;
-            end else if ParameterString.StartsWith('DATE_RANGE|') then begin
-                // Date range background refresh
-                PipePos := ParameterString.IndexOf('|');
-                if PipePos > 0 then begin
-                    FromText := CopyStr(ParameterString, PipePos + 1);
-                    SecondPipe := FromText.IndexOf('|');
-                    if SecondPipe > 0 then begin
-                        ToText := CopyStr(FromText, SecondPipe + 1);
-                        FromText := CopyStr(FromText, 1, SecondPipe - 1);
-                        if Evaluate(FromDate, FromText) and Evaluate(ToDate, ToText) then
-                            ProcessDateRangeForBackground(FromDate, ToDate);
-                    end;
-                end;
-            end else begin
-                // Bulk refresh attempt
-                if not TryBulkRefreshForBackground() then begin
-                    // Create error log for bulk refresh failure
-                    CreateContextRestrictionErrorLog('BULK_REFRESH', 'Bulk refresh failed in job queue context');
-                end;
-            end;
+            repeat
+                LhdnStatus := GetRequiredDocumentStatus(SubmissionDetails, SubmissionLogRec."Document UUID");
+                SubmissionLogRec.Status := LhdnStatus;
+                SubmissionLogRec."Response Date" := CurrentDateTime;
+                SubmissionLogRec."Last Updated" := CurrentDateTime;
+                SubmissionLogRec.Modify();
+                SynchronizePostedSalesInvoiceStatus(SubmissionLogRec."Invoice No.", LhdnStatus);
+            until SubmissionLogRec.Next() = 0;
+        end else if ParameterString.StartsWith('DATE_RANGE|') then begin
+            PipePos := ParameterString.IndexOf('|');
+            FromText := CopyStr(ParameterString, PipePos + 1);
+            SecondPipe := FromText.IndexOf('|');
+            if SecondPipe = 0 then
+                Error('Invalid date range job parameter: %1.', ParameterString);
+            ToText := CopyStr(FromText, SecondPipe + 1);
+            FromText := CopyStr(FromText, 1, SecondPipe - 1);
+            if not Evaluate(FromDate, FromText) or not Evaluate(ToDate, ToText) then
+                Error('Invalid date range job parameter: %1.', ParameterString);
+            if (FromDate = 0D) or (ToDate = 0D) or (FromDate > ToDate) then
+                Error('Invalid date range job parameter: %1.', ParameterString);
+            ProcessDateRangeForBackground(FromDate, ToDate);
+        end else if (ParameterString = '') or (ParameterString = 'BULK_REFRESH_ALL') then begin
+            RefreshSubmissionStatusesBackground();
         end else begin
-            // No job queue entry found - this shouldn't happen but handle gracefully
-            CreateContextRestrictionErrorLog('NO_JOB_ENTRY', 'No job queue entry found during background processing');
+            Error('Unsupported e-Invoice status refresh job parameter: %1.', ParameterString);
         end;
     end;
 
@@ -1709,6 +1679,7 @@ codeunit 50312 "eInvoice Submission Status"
         LhdnStatus: Text;
         PipePos: Integer;
         DocumentType: Text;
+        RawResponseText: Text;
         // Variables for DATE_RANGE parameter parsing
         FromText2: Text;
         ToText2: Text;
@@ -1739,12 +1710,12 @@ codeunit 50312 "eInvoice Submission Status"
                     SubmissionLogRec.SetRange("Submission UID", SubmissionUID);
                     if SubmissionLogRec.FindFirst() then begin
                         // Direct API call - this runs in background context where HTTP is allowed
-                        if CheckSubmissionStatus(SubmissionUID, SubmissionDetails, DocumentType) then begin
+                        if CheckSubmissionStatus(SubmissionUID, SubmissionDetails, DocumentType, RawResponseText) then begin
                             // Extract status using Document UUID for precise matching
                             if SubmissionLogRec."Document UUID" <> '' then
-                                LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails, SubmissionLogRec."Document UUID")
+                                LhdnStatus := GetRequiredDocumentStatus(RawResponseText, SubmissionLogRec."Document UUID")
                             else
-                                LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails);
+                                LhdnStatus := GetRequiredDocumentStatus(RawResponseText, '');
 
                             SubmissionLogRec.Status := LhdnStatus;
                             SubmissionLogRec."Response Date" := CurrentDateTime;
@@ -1754,7 +1725,7 @@ codeunit 50312 "eInvoice Submission Status"
                             if (LhdnStatus = 'Invalid') or (LhdnStatus = 'Rejected') then begin
                                 if SubmissionLogRec."Document UUID" <> '' then begin
                                     CorrelationId := CreateGuid();
-                                    if ParseSubmissionResponseForErrors(SubmissionDetails, SubmissionLogRec."Document UUID", ErrorJsonText, HttpStatusCode) then begin
+                                    if ParseSubmissionResponseForErrors(RawResponseText, SubmissionLogRec."Document UUID", ErrorJsonText, HttpStatusCode) then begin
                                         // Store the error details using the same method as initial submission
                                         ParseAndStoreErrorResponse(SubmissionLogRec, ErrorJsonText, HttpStatusCode, CorrelationId);
                                     end else begin
@@ -1838,6 +1809,7 @@ codeunit 50312 "eInvoice Submission Status"
         ErrorJsonText: Text;
         HttpStatusCode: Integer;
         CorrelationId: Text;
+        RawResponseText: Text;
     begin
         if (FromDate = 0D) or (ToDate = 0D) then
             exit;
@@ -1855,33 +1827,23 @@ codeunit 50312 "eInvoice Submission Status"
                 TrimmedUid := CleanQuotesFromText(SubmissionLog."Submission UID");
                 TrimmedUid := DelChr(TrimmedUid, '<>', ' '); // trim leading/trailing spaces
 
-                if not ValidateSubmissionUid(TrimmedUid) then begin
-                    SubmissionLog."Error Message" := CopyStr(
-                        StrSubstNo('Skipped: Invalid Submission UID format "%1" (trimmed from "%2").', TrimmedUid, SubmissionLog."Submission UID"),
-                        1, MaxStrLen(SubmissionLog."Error Message"));
-                    SubmissionLog."Last Updated" := CurrentDateTime;
-                    SubmissionLog.Modify();
-                    Sleep(100);
-                    continue;
-                end;
+                if not ValidateSubmissionUid(TrimmedUid) then
+                    Error('Invalid Submission UID "%1" for document %2.', SubmissionLog."Submission UID", SubmissionLog."Invoice No.");
 
-                if CheckSubmissionStatus(TrimmedUid, SubmissionDetails, DocumentType) then begin
+                if CheckSubmissionStatus(TrimmedUid, SubmissionDetails, DocumentType, RawResponseText) then begin
                     if SubmissionLog."Document UUID" <> '' then
-                        LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails, SubmissionLog."Document UUID")
+                        LhdnStatus := GetRequiredDocumentStatus(RawResponseText, SubmissionLog."Document UUID")
                     else
-                        LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails);
+                        LhdnStatus := GetRequiredDocumentStatus(RawResponseText, '');
 
                     SubmissionLog.Status := LhdnStatus;
                     SubmissionLog."Response Date" := CurrentDateTime;
                     SubmissionLog."Last Updated" := CurrentDateTime;
-                    if DocumentType <> '' then
-                        SubmissionLog."Document Type" := DocumentType;
-
                     // Parse and store validation errors if status is Invalid or Rejected
                     if (LhdnStatus = 'Invalid') or (LhdnStatus = 'Rejected') then begin
                         if SubmissionLog."Document UUID" <> '' then begin
                             CorrelationId := CreateGuid();
-                            if ParseSubmissionResponseForErrors(SubmissionDetails, SubmissionLog."Document UUID", ErrorJsonText, HttpStatusCode) then begin
+                            if ParseSubmissionResponseForErrors(RawResponseText, SubmissionLog."Document UUID", ErrorJsonText, HttpStatusCode) then begin
                                 // Store the error details using the same method as initial submission
                                 ParseAndStoreErrorResponse(SubmissionLog, ErrorJsonText, HttpStatusCode, CorrelationId);
                             end;
@@ -1893,14 +1855,7 @@ codeunit 50312 "eInvoice Submission Status"
                     // Keep sales invoice header in sync
                     SynchronizePostedSalesInvoiceStatus(SubmissionLog."Invoice No.", LhdnStatus);
                 end else begin
-                    // Enhance 404 guidance when refreshing by date range
-                    if SubmissionDetails.Contains('HTTP Error 404') then
-                        SubmissionDetails += '\\Hint: 404 usually means the Submission UID was not found in the selected environment.\' +
-                                             'Verify that your e-Invoice Setup Environment matches where this UID was created (Preprod vs Production).';
-
-                    SubmissionLog."Error Message" := CopyStr(SubmissionDetails, 1, MaxStrLen(SubmissionLog."Error Message"));
-                    SubmissionLog."Last Updated" := CurrentDateTime;
-                    SubmissionLog.Modify();
+                    Error('Status refresh failed for submission %1: %2', TrimmedUid, SubmissionDetails);
                 end;
 
                 // Respect API rate limit
@@ -1913,17 +1868,15 @@ codeunit 50312 "eInvoice Submission Status"
     /// Try direct API call specifically for background job context
     /// Uses additional error handling for strict HTTP policy environments
     /// </summary>
-    [TryFunction]
-    local procedure TryDirectApiCallForBackground(SubmissionUid: Text; var SubmissionDetails: Text)
+    local procedure TryDirectApiCallForBackground(SubmissionUid: Text; var SubmissionDetails: Text): Boolean
     var
         DocumentType: Text;
+        RawResponseText: Text;
     begin
-        // Initialize helper with minimal overhead
-        eInvoiceHelper.InitializeHelper();
-
-        // Attempt the status check with try-catch
-        // If this fails even in job queue, it indicates very strict HTTP restrictions
-        CheckSubmissionStatus(SubmissionUid, SubmissionDetails, DocumentType);
+        if not CheckSubmissionStatus(SubmissionUid, SubmissionDetails, DocumentType, RawResponseText) then
+            exit(false);
+        SubmissionDetails := RawResponseText;
+        exit(true);
     end;
 
     /// <summary>
@@ -2005,9 +1958,9 @@ codeunit 50312 "eInvoice Submission Status"
         if TryDirectApiCallForBackground(SubmissionLogRec."Submission UID", SubmissionDetails) then begin
             // Success - extract status and update using Document UUID for precise matching
             if SubmissionLogRec."Document UUID" <> '' then
-                LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails, SubmissionLogRec."Document UUID")
+                LhdnStatus := GetRequiredDocumentStatus(SubmissionDetails, SubmissionLogRec."Document UUID")
             else
-                LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails);
+                LhdnStatus := GetRequiredDocumentStatus(SubmissionDetails, '');
 
             // Update record
             SubmissionLogRec.Status := LhdnStatus;
@@ -2021,41 +1974,11 @@ codeunit 50312 "eInvoice Submission Status"
             // Status refreshed successfully - no message needed as requested by user
             exit(true);
         end else begin
-            // Direct call failed - likely due to context restrictions
-            // Create a background job for the refresh
-            if CreateBackgroundStatusRefreshJob(SubmissionLogRec."Submission UID") then begin
-                SubmissionLogRec."Error Message" := 'Background refresh scheduled due to context restrictions';
-                SubmissionLogRec."Last Updated" := CurrentDateTime;
-                SubmissionLogRec.Modify();
-
-                Message('Context restrictions detected!\\\\' +
-                       'Submission UID: %1\\\\' +
-                       'A background job has been created to refresh the status.\\' +
-                       'The status will be updated automatically within a few minutes.\\' +
-                       'Check the Job Queue or refresh this page later to see the updated status.\\\\' +
-                       'NOTE: If the background job also fails with context restrictions,\\' +
-                       'use "Manual Status Check Guide" for alternative options.',
-                       SubmissionLogRec."Submission UID");
-                exit(true);
-            end else begin
-                // Can't create background job either - provide comprehensive manual options
-                SubmissionLogRec."Error Message" := CopyStr('Context restrictions prevent automatic refresh. Please use manual verification methods.', 1, MaxStrLen(SubmissionLogRec."Error Message"));
-                SubmissionLogRec."Last Updated" := CurrentDateTime;
-                SubmissionLogRec.Modify();
-
-                Message('Strict HTTP Context Restrictions Detected\\\\' +
-                       'Submission UID: %1\\\\' +
-                       'Your Business Central environment has very strict HTTP policies\\' +
-                       'that prevent API calls in all contexts (UI and background jobs).\\\\' +
-                       'IMMEDIATE SOLUTIONS:\\' +
-                       '1. Click "Manual Status Check Guide" for detailed instructions\\' +
-                       '2. Check LHDN MyInvois portal directly\\' +
-                       '3. Use external API testing tools\\' +
-                       '4. Contact system administrator for HTTP policy review\\\\' +
-                       'This is an environment configuration issue, not an application error.',
-                       SubmissionLogRec."Submission UID");
-                exit(false);
-            end;
+            SubmissionLogRec."Error Message" := CopyStr(SubmissionDetails, 1, MaxStrLen(SubmissionLogRec."Error Message"));
+            SubmissionLogRec."Last Updated" := CurrentDateTime;
+            SubmissionLogRec.Modify();
+            Message('Status refresh failed: %1', SubmissionDetails);
+            exit(false);
         end;
     end;    /// <summary>
             /// Refresh status for a specific submission log entry
@@ -2070,6 +1993,7 @@ codeunit 50312 "eInvoice Submission Status"
         ErrorJsonText: Text;
         HttpStatusCode: Integer;
         CorrelationId: Text;
+        RawResponseText: Text;
     begin
         if not IsJotexCompany() then begin
             Message('Operation not permitted. This e-Invoice feature is enabled only for JOTEX SDN BHD.');
@@ -2083,27 +2007,24 @@ codeunit 50312 "eInvoice Submission Status"
 
         // Check status using LHDN API
         eInvoiceHelper.InitializeHelper();
-        ApiSuccess := CheckSubmissionStatus(SubmissionLogRec."Submission UID", SubmissionDetails, DocumentType);
+        ApiSuccess := CheckSubmissionStatus(SubmissionLogRec."Submission UID", SubmissionDetails, DocumentType, RawResponseText);
 
         if ApiSuccess then begin
             // Extract the proper status from LHDN response using Document UUID for precise matching
             if SubmissionLogRec."Document UUID" <> '' then
-                LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails, SubmissionLogRec."Document UUID")
+                LhdnStatus := GetRequiredDocumentStatus(RawResponseText, SubmissionLogRec."Document UUID")
             else
-                LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails);
+                LhdnStatus := GetRequiredDocumentStatus(RawResponseText, '');
 
             // Update the log entry with the current LHDN status
             SubmissionLogRec.Status := LhdnStatus;
             SubmissionLogRec."Response Date" := CurrentDateTime;
             SubmissionLogRec."Last Updated" := CurrentDateTime;
-            if DocumentType <> '' then
-                SubmissionLogRec."Document Type" := DocumentType;
-
             // Parse and store validation errors if status is Invalid or Rejected
             if (LhdnStatus = 'Invalid') or (LhdnStatus = 'Rejected') then begin
                 if SubmissionLogRec."Document UUID" <> '' then begin
                     CorrelationId := CreateGuid();
-                    if ParseSubmissionResponseForErrors(SubmissionDetails, SubmissionLogRec."Document UUID", ErrorJsonText, HttpStatusCode) then begin
+                    if ParseSubmissionResponseForErrors(RawResponseText, SubmissionLogRec."Document UUID", ErrorJsonText, HttpStatusCode) then begin
                         // Store the error details using the same method as initial submission
                         // This will populate the Error Message field with validation error details
                         ParseAndStoreErrorResponse(SubmissionLogRec, ErrorJsonText, HttpStatusCode, CorrelationId);
@@ -2177,6 +2098,7 @@ codeunit 50312 "eInvoice Submission Status"
         ErrorJsonText: Text;
         HttpStatusCode: Integer;
         CorrelationId: Text;
+        RawResponseText: Text;
     begin
         if not IsJotexCompany() then begin
             Message('Operation not permitted. This e-Invoice feature is enabled only for JOTEX SDN BHD.');
@@ -2204,26 +2126,23 @@ codeunit 50312 "eInvoice Submission Status"
 
                 // Refresh status using LHDN API
                 eInvoiceHelper.InitializeHelper();
-                ApiSuccess := CheckSubmissionStatus(SubmissionLog."Submission UID", SubmissionDetails, DocumentType);
+                ApiSuccess := CheckSubmissionStatus(SubmissionLog."Submission UID", SubmissionDetails, DocumentType, RawResponseText);
 
                 if ApiSuccess then begin
                     // Extract status using Document UUID for precise matching
                     if SubmissionLog."Document UUID" <> '' then
-                        LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails, SubmissionLog."Document UUID")
+                        LhdnStatus := GetRequiredDocumentStatus(RawResponseText, SubmissionLog."Document UUID")
                     else
-                        LhdnStatus := ExtractDocumentStatusFromJson(SubmissionDetails);
+                        LhdnStatus := GetRequiredDocumentStatus(RawResponseText, '');
 
                     SubmissionLog.Status := LhdnStatus;
                     SubmissionLog."Response Date" := CurrentDateTime;
                     SubmissionLog."Last Updated" := CurrentDateTime;
-                    if DocumentType <> '' then
-                        SubmissionLog."Document Type" := DocumentType;
-
                     // Parse and store validation errors if status is Invalid or Rejected
                     if (LhdnStatus = 'Invalid') or (LhdnStatus = 'Rejected') then begin
                         if SubmissionLog."Document UUID" <> '' then begin
                             CorrelationId := CreateGuid();
-                            if ParseSubmissionResponseForErrors(SubmissionDetails, SubmissionLog."Document UUID", ErrorJsonText, HttpStatusCode) then begin
+                            if ParseSubmissionResponseForErrors(RawResponseText, SubmissionLog."Document UUID", ErrorJsonText, HttpStatusCode) then begin
                                 // Store the error details using the same method as initial submission
                                 ParseAndStoreErrorResponse(SubmissionLog, ErrorJsonText, HttpStatusCode, CorrelationId);
                             end else begin
@@ -2384,7 +2303,6 @@ codeunit 50312 "eInvoice Submission Status"
         RequestHeaders.Add('Accept', 'application/json');
         RequestHeaders.Add('Accept-Language', 'en');
         RequestHeaders.Add('Authorization', 'Bearer ' + AccessToken);
-        RequestHeaders.Add('Content-Type', 'application/json; charset=utf-8');
         RequestHeaders.Add('User-Agent', 'BusinessCentral-eInvoice/2.0');
         RequestHeaders.Add('X-Correlation-ID', CorrelationId);
         RequestHeaders.Add('X-Request-Source', 'BusinessCentral-SubmissionLog');
@@ -2520,7 +2438,8 @@ codeunit 50312 "eInvoice Submission Status"
     [TryFunction]
     local procedure TryHttpClientSend(var HttpClient: HttpClient; var HttpRequestMessage: HttpRequestMessage; var HttpResponseMessage: HttpResponseMessage)
     begin
-        HttpClient.Send(HttpRequestMessage, HttpResponseMessage);
+        if not HttpClient.Send(HttpRequestMessage, HttpResponseMessage) then
+            Error('Failed to send the HTTP request: %1', GetLastErrorText());
     end;
 
     /// <summary>
@@ -2556,6 +2475,8 @@ codeunit 50312 "eInvoice Submission Status"
     var
         JobQueueEntry: Record "Job Queue Entry";
     begin
+        if not ValidateSubmissionUid(SubmissionUid) then
+            Error('Cannot schedule status refresh: invalid Submission UID "%1".', SubmissionUid);
         // Create job queue entry for background status refresh
         JobQueueEntry.Init();
         JobQueueEntry."Object Type to Run" := JobQueueEntry."Object Type to Run"::Codeunit;
@@ -2753,6 +2674,53 @@ codeunit 50312 "eInvoice Submission Status"
     /// Extract document-level status from LHDN API JSON response
     /// Prioritizes individual document status over submission-level overallStatus
     /// </summary>
+    procedure GetRequiredDocumentStatus(ResponseText: Text; DocumentUuidToMatch: Text): Text
+    var
+        Response: JsonObject;
+        Document: JsonObject;
+        Token: JsonToken;
+        Documents: JsonArray;
+        DocumentUuid: Text;
+        Status: Text;
+        DocumentCount: Integer;
+        i: Integer;
+    begin
+        if not Response.ReadFrom(ResponseText) then
+            Error('The submission response is not valid JSON.');
+        if not Response.Get('documentSummary', Token) or not Token.IsArray() then
+            Error('The submission response does not contain a document summary.');
+        Documents := Token.AsArray();
+        if DocumentUuidToMatch = '' then begin
+            if not Response.Get('documentCount', Token) then
+                Error('Cannot determine the number of documents in the submission.');
+            DocumentCount := Token.AsValue().AsInteger();
+            if (DocumentCount <> 1) or (Documents.Count() <> 1) then
+                Error('A document UUID is required to refresh a submission with multiple documents.');
+        end;
+
+        for i := 0 to Documents.Count() - 1 do begin
+            Documents.Get(i, Token);
+            if Token.IsObject() then begin
+                Document := Token.AsObject();
+                DocumentUuid := '';
+                if Document.Get('uuid', Token) and Token.IsValue() then
+                    if not Token.AsValue().IsNull() then
+                        DocumentUuid := Token.AsValue().AsText();
+                if (DocumentUuidToMatch = '') or (DocumentUuid = DocumentUuidToMatch) then begin
+                    if not Document.Get('status', Token) or not Token.IsValue() then
+                        Error('The matching document has no status.');
+                    if Token.AsValue().IsNull() then
+                        Error('The matching document has no status.');
+                    Status := FormatLhdnStatus(Token.AsValue().AsText());
+                    if (Status = '') or (LowerCase(Status) = 'unknown') then
+                        Error('The matching document has no usable status.');
+                    exit(Status);
+                end;
+            end;
+        end;
+        Error('Document UUID %1 was not found in the returned submission page.', DocumentUuidToMatch);
+    end;
+
     local procedure ExtractDocumentStatusFromJson(ResponseText: Text): Text
     var
         JsonObject: JsonObject;
